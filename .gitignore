@@ -1,0 +1,24 @@
+# Python / tooling caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Local outputs: checkpoints, token caches, logs, metrics, generated samples
+outputs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+
+# Large archives / temporary files
+*.tmp
+*.log
+.DS_Store
+.env

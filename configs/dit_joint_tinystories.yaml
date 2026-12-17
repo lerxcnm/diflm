@@ -1,0 +1,41 @@
+seed: 1337
+data:
+  train_cache: outputs/data/tinystories_train.npy
+  val_cache: outputs/data/tinystories_val.npy
+  seq_len: 256
+  block_size: 16
+  val_max_sequences: 1024
+  num_workers: 2
+model:
+  d_model: 384
+  depth: 6
+  n_heads: 6
+  d_ff: 1536
+  dropout: 0.05
+train:
+  batch_size: 8
+  grad_accum: 2
+  reference_vram_gb: 10.7
+  auto_scale_batch: true
+  lr: 0.00005
+  vae_lr: 0.00002
+  min_lr_ratio: 0.1
+  weight_decay: 0.01
+  grad_clip: 1.0
+  max_steps: 1500
+  warmup_steps: 100
+  log_every: 25
+  val_every: 150
+  ckpt_every: 500
+  eval_batches: 24
+  beta_max: 0.002
+  free_bits: 0.05
+  recon_weight: 0.5
+  ref_kl_weight: 0.05
+  cfg_drop_prob: 0.15
+  sample_every: 0
+vae_checkpoint: outputs/checkpoints/vae_best.pt
+dit_checkpoint: outputs/checkpoints/dit_best.pt
+out_dir: outputs/checkpoints
+metrics_dir: outputs/metrics
+joint_vae: true

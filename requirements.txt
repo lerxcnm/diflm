@@ -1,0 +1,6 @@
+torch>=2.1
+transformers>=4.40
+datasets>=2.18
+numpy>=1.26
+PyYAML>=6.0
+pytest>=8.0

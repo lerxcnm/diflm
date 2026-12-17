@@ -1,0 +1,88 @@
+# Colab / Google Drive scaling preset for a 24GB L4 or 40GB A100.
+# Cache 100M TinyStories train tokens and a 2M-token validation shard, e.g.:
+#   PYTHONPATH=. python -m src.data.pipeline --dataset tinystories --split train \
+#       --out /content/drive/MyDrive/latent_diff_run1/data/tinystories_100m_train.npy \
+#       --max-tokens 100000000 --seed 1337 --shuffle
+#   PYTHONPATH=. python -m src.data.pipeline --dataset tinystories --split validation \
+#       --out /content/drive/MyDrive/latent_diff_run1/data/tinystories_100m_val.npy \
+#       --max-tokens 2000000
+# Then launch either stage with:
+#   PYTHONPATH=. python -m src.training.train_vae \
+#       --config configs/colab_tinystories_100m.yaml \
+#       --output-dir /content/drive/MyDrive/latent_diff_run1
+#   PYTHONPATH=. python -m src.training.train_dit \
+#       --config configs/colab_tinystories_100m.yaml \
+#       --output-dir /content/drive/MyDrive/latent_diff_run1
+seed: 1337
+precision: bf16
+vae_checkpoint: outputs/checkpoints/vae_best.pt
+data:
+  train_cache: outputs/data/tinystories_100m_train.npy
+  val_cache: outputs/data/tinystories_100m_val.npy
+  train_tokens: 100000000
+  val_tokens: 2000000
+  seq_len: 256
+  block_size: 16
+  val_max_sequences: 2048
+  num_workers: 4
+vae:
+  model:
+    d_model: 384
+    n_enc_layers: 6
+    n_dec_layers: 6
+    n_heads: 6
+    d_ff: 1536
+    latent_dim: 16
+    dropout: 0.1
+  train:
+    batch_size: 48
+    grad_accum: 1
+    reference_vram_gb: 24.0
+    auto_scale_batch: true
+    lr: 0.0003
+    min_lr_ratio: 0.1
+    weight_decay: 0.01
+    grad_clip: 1.0
+    max_steps: 30000
+    warmup_steps: 1000
+    beta_max: 0.008
+    free_bits: 0.05
+    mask_prob: 0.15
+    log_every: 50
+    val_every: 1000
+    ckpt_every: 1000
+    eval_batches: 64
+dit:
+  model:
+    latent_dim: 16
+    d_model: 512
+    depth: 12
+    n_heads: 8
+    d_ff: 2048
+    dropout: 0.05
+  train:
+    batch_size: 8
+    grad_accum: 4
+    reference_vram_gb: 24.0
+    auto_scale_batch: true
+    lr: 0.0002
+    min_lr_ratio: 0.1
+    weight_decay: 0.01
+    grad_clip: 1.0
+    max_steps: 40000
+    warmup_steps: 1000
+    log_every: 50
+    val_every: 1000
+    ckpt_every: 2000
+    eval_batches: 64
+    cfg_drop_prob: 0.15
+    # Periodic sample sheets: <output-dir>/samples/step_XXXXXXX.{txt,jsonl}
+    sample_every: 2000
+    sample_prompts: 8
+    sample_prompt_tokens: 32
+    sample_max_new_blocks: 4
+    sample_steps: 16
+    sample_solver: heun
+    sample_cfg_scale: 2.0
+    sample_seed: 1337
+joint_vae: false
