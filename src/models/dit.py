@@ -14,6 +14,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .blocks import (
     FourierRoPE,
@@ -21,6 +22,7 @@ from .blocks import (
     RotaryDiTAttention,
     TimestepEmbedder,
     block_causal_mask,
+    block_causal_window_mask,
     modulate,
 )
 
@@ -57,9 +59,15 @@ class DiT(nn.Module):
         n_heads: int = 6,
         d_ff: int = 1536,
         dropout: float = 0.05,
+        swa_window_blocks: int | None = None,
+        global_attn_every: int | None = 4,
+        grad_checkpointing: bool = False,
     ):
         super().__init__()
         assert d_model % n_heads == 0
+        self.swa_window_blocks = None if swa_window_blocks is None else int(swa_window_blocks)
+        self.global_attn_every = None if global_attn_every is None else int(global_attn_every)
+        self.grad_checkpointing = bool(grad_checkpointing)
         self.config = dict(
             latent_dim=latent_dim,
             block_size=block_size,
@@ -69,6 +77,9 @@ class DiT(nn.Module):
             n_heads=n_heads,
             d_ff=d_ff,
             dropout=dropout,
+            swa_window_blocks=self.swa_window_blocks,
+            global_attn_every=self.global_attn_every,
+            grad_checkpointing=self.grad_checkpointing,
         )
         self.latent_dim = latent_dim
         self.block_size = block_size
@@ -119,6 +130,19 @@ class DiT(nn.Module):
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    @property
+    def use_swa(self) -> bool:
+        return self.swa_window_blocks is not None
+
+    def is_global_layer(self, layer_idx: int) -> bool:
+        """Whether layer index (0-based) uses full block-causal attention."""
+        if self.swa_window_blocks is None:
+            return True
+        every = self.global_attn_every
+        if not every or every <= 0:
+            return False
+        return (layer_idx + 1) % every == 0
+
     def forward(
         self,
         z: torch.Tensor,
@@ -126,12 +150,15 @@ class DiT(nn.Module):
         attn_mask: torch.Tensor,
         type_ids: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
+        sliding_attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict velocity for every token in z.
 
         z: [B, L, latent_dim]. t: [B] or [B, L] in [0, 1]. attn_mask: [L, L]
-        boolean (True = attend). type_ids: [L] or [B, L] of 0/1. positions: [L].
-        Returns [B, L, latent_dim].
+        full block-causal (or two-stream) boolean mask (True = attend).
+        sliding_attn_mask: optional local-window version of ``attn_mask``; required
+        by local layers when ``swa_window_blocks`` is set. type_ids: [L] or [B, L]
+        of 0/1. positions: [L]. Returns [B, L, latent_dim].
         """
         b, length, _ = z.shape
         if t.ndim == 1:
@@ -145,8 +172,20 @@ class DiT(nn.Module):
         x = x + type_emb
         x = self.drop(x)
         c = self.t_embed(t.reshape(-1)).reshape(b, length, self.d_model)
-        for block in self.blocks:
-            x = block(x, c, attn_mask=attn_mask, positions=positions)
+        for layer_idx, block in enumerate(self.blocks):
+            if self.use_swa and not self.is_global_layer(layer_idx):
+                if sliding_attn_mask is None:
+                    raise ValueError(
+                        "sliding_attn_mask is required for local layers when "
+                        "swa_window_blocks is enabled"
+                    )
+                layer_mask = sliding_attn_mask
+            else:
+                layer_mask = attn_mask
+            if self.grad_checkpointing and self.training and torch.is_grad_enabled():
+                x = checkpoint(block, x, c, layer_mask, positions, use_reentrant=False)
+            else:
+                x = block(x, c, layer_mask, positions)
         shift, scale = self.final_ada(F.silu(c)).chunk(2, dim=-1)
         x = modulate(self.final_norm(x), shift, scale)
         return self.final_linear(x)
@@ -173,6 +212,25 @@ def two_stream_mask(n_blocks: int, block_size: int, device=None) -> torch.Tensor
         )
     )
     return clean_allowed | noisy_allowed
+
+
+def two_stream_window_mask(
+    n_blocks: int, block_size: int, window_blocks: int, device=None
+) -> torch.Tensor:
+    """Sliding-window version of ``two_stream_mask`` for local DiT layers.
+
+    Clean block i attends clean blocks [i-W, i]; noisy block i attends clean blocks
+    [i-W, i-1] plus its own noisy block. ``window_blocks=None`` returns the full mask.
+    """
+    base = two_stream_mask(n_blocks, block_size, device=device)
+    if window_blocks is None:
+        return base
+    w = max(0, int(window_blocks))
+    length = n_blocks * block_size
+    block = torch.arange(length, device=device) // block_size
+    all_blocks = torch.cat([block, block])
+    block_diff = all_blocks[:, None] - all_blocks[None, :]
+    return base & (block_diff <= w)
 
 
 def sample_cfg_drop_mask(bsz: int, cfg_drop_prob: float, device, generator=None):
@@ -228,7 +286,15 @@ def flow_loss_all_blocks(
     positions = torch.cat([torch.arange(length, device=z0.device),
                            torch.arange(length, device=z0.device)])
     mask = two_stream_mask(nb, t_len, device=z0.device)
-    pred = dit(seq, t_seq, attn_mask=mask, type_ids=type_ids, positions=positions)
+    swa_window = getattr(dit, "swa_window_blocks", None)
+    sliding_mask = (
+        two_stream_window_mask(nb, t_len, swa_window, device=z0.device)
+        if swa_window is not None else None
+    )
+    pred = dit(
+        seq, t_seq, attn_mask=mask, type_ids=type_ids, positions=positions,
+        sliding_attn_mask=sliding_mask,
+    )
     pred_target = pred[:, length:]
     fm = F.mse_loss(pred_target.float(), target_v)
     zero = target_v.pow(2).mean().detach()
@@ -257,5 +323,13 @@ def predict_target_velocity(
     positions = torch.arange(total_len, device=seq.device)
     n_blocks = total_len // t_len
     mask = block_causal_mask(n_blocks, t_len, device=seq.device)
-    pred = dit(seq, t_seq, attn_mask=mask, type_ids=type_ids, positions=positions)
+    swa_window = getattr(dit, "swa_window_blocks", None)
+    sliding_mask = (
+        block_causal_window_mask(n_blocks, t_len, swa_window, device=seq.device)
+        if swa_window is not None else None
+    )
+    pred = dit(
+        seq, t_seq, attn_mask=mask, type_ids=type_ids, positions=positions,
+        sliding_attn_mask=sliding_mask,
+    )
     return pred[:, -t_len:].float()

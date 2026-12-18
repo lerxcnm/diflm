@@ -6,19 +6,23 @@ data:
   block_size: 16
   val_max_sequences: 1024
   num_workers: 2
+  train_latents_cache: null
+  val_latents_cache: null
 model:
   d_model: 384
   depth: 6
   n_heads: 6
   d_ff: 1536
   dropout: 0.05
+  swa_window_blocks: null
+  global_attn_every: 4
 train:
   batch_size: 8
   grad_accum: 2
   reference_vram_gb: 10.7
   auto_scale_batch: true
-  lr: 0.00005
-  vae_lr: 0.00002
+  lr: 5.0e-05
+  vae_lr: 2.0e-05
   min_lr_ratio: 0.1
   weight_decay: 0.01
   grad_clip: 1.0
@@ -34,6 +38,8 @@ train:
   ref_kl_weight: 0.05
   cfg_drop_prob: 0.15
   sample_every: 0
+  grad_checkpointing: false
+  use_8bit_adam: false
 vae_checkpoint: outputs/checkpoints/vae_best.pt
 dit_checkpoint: outputs/checkpoints/dit_best.pt
 out_dir: outputs/checkpoints

@@ -31,6 +31,26 @@ def block_causal_mask(n_blocks: int, block_size: int, device=None) -> torch.Tens
     return block_ids[None, :] <= block_ids[:, None]
 
 
+def block_causal_window_mask(
+    n_blocks: int, block_size: int, window_blocks: int, device=None
+) -> torch.Tensor:
+    """Block-causal mask restricted to a local block window.
+
+    A query in block i attends to its own block and at most ``window_blocks``
+    previous blocks (blocks j with ``i - window_blocks <= j <= i``). This is the
+    inference-layout mask for ``[clean history blocks | noisy target block]``: the
+    last noisy block sees its own block plus the previous W clean blocks. Passing
+    ``window_blocks=None`` returns the full block-causal mask.
+    """
+    base = block_causal_mask(n_blocks, block_size, device=device)
+    if window_blocks is None:
+        return base
+    w = max(0, int(window_blocks))
+    length = n_blocks * block_size
+    block_ids = torch.arange(length, device=device) // block_size
+    return base & ((block_ids[:, None] - block_ids[None, :]) <= w)
+
+
 class SelfAttention(nn.Module):
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0):
         super().__init__()

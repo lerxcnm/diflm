@@ -34,3 +34,4 @@ train:
   val_every: 150
   warmup_steps: 100
   weight_decay: 0.01
+  use_8bit_adam: false

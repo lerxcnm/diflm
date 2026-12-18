@@ -1,14 +1,19 @@
+import json
+
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import TensorDataset
 
-from src.models.blocks import block_causal_mask, causal_bool_mask
+from src.data.preencode_latents import PreencodedLatentDataset
+from src.models.blocks import block_causal_mask, block_causal_window_mask, causal_bool_mask
 from src.models.dit import (
     DiT,
     flow_loss_all_blocks,
     predict_target_velocity,
     sample_cfg_drop_mask,
     two_stream_mask,
+    two_stream_window_mask,
 )
 from src.models.vae import BlockVAE
 from src.inference.sample import cfg_velocity, integrate_flow
@@ -31,10 +36,14 @@ def make_vae(block_size=8, latent_dim=4):
     )
 
 
-def make_dit(block_size=8, latent_dim=4, max_blocks=4, randomize_ada=False):
+def make_dit(block_size=8, latent_dim=4, max_blocks=4, randomize_ada=False,
+             swa_window_blocks=None, global_attn_every=4, grad_checkpointing=False):
     dit = DiT(
         latent_dim=latent_dim, block_size=block_size, max_blocks=max_blocks,
         d_model=32, depth=2, n_heads=2, d_ff=64, dropout=0.0,
+        swa_window_blocks=swa_window_blocks,
+        global_attn_every=global_attn_every,
+        grad_checkpointing=grad_checkpointing,
     )
     if randomize_ada:
         with torch.no_grad():
@@ -353,7 +362,11 @@ def test_colab_100m_config_and_output_dir_rebasing():
     assert cfg["data"]["train_tokens"] == 100_000_000
     assert cfg["model"]["depth"] >= 12
     assert 512 <= cfg["model"]["d_model"] <= 768
+    assert cfg["model"]["swa_window_blocks"] == 8
+    assert cfg["model"]["global_attn_every"] == 4
     assert cfg["train"]["cfg_drop_prob"] == 0.15
+    assert "grad_checkpointing" in cfg["train"]
+    assert "use_8bit_adam" in cfg["train"]
     assert cfg["train"]["sample_every"] > 0
     assert cfg["train"]["ckpt_every"] > 0
     assert cfg["out_dir"] == f"{root}/checkpoints"
@@ -361,9 +374,113 @@ def test_colab_100m_config_and_output_dir_rebasing():
     assert cfg["vae_checkpoint"] == f"{root}/checkpoints/vae_best.pt"
     assert cfg["data"]["train_cache"] == f"{root}/data/tinystories_100m_train.npy"
     assert cfg["data"]["val_cache"] == f"{root}/data/tinystories_100m_val.npy"
+    assert cfg["data"]["train_latents_cache"] == f"{root}/data/tinystories_100m_train_latents.npy"
+    assert cfg["data"]["val_latents_cache"] == f"{root}/data/tinystories_100m_val_latents.npy"
     vcfg = load_stage_config(
         "configs/colab_tinystories_100m.yaml", stage="vae", output_dir=root
     )
     assert vcfg["out_dir"] == f"{root}/checkpoints"
     assert vcfg["train"]["max_steps"] > 0
     assert "n_enc_layers" in vcfg["model"]
+
+def test_windowed_block_and_two_stream_masks():
+    m = block_causal_window_mask(4, 2, window_blocks=1)
+    # block 3 query (token 6) attends blocks 2 and 3 only, never block 1/0
+    assert m[6, 4] and m[6, 6] and m[6, 7]
+    assert not m[6, 2] and not m[6, 0]
+    # future blocks are still forbidden
+    assert not m[2, 6]
+    full = block_causal_window_mask(4, 2, window_blocks=None)
+    assert torch.equal(full, block_causal_mask(4, 2))
+
+    t = two_stream_window_mask(4, 2, window_blocks=1)
+    L = 8
+    # clean block 3 sees clean blocks 2,3 only
+    assert t[6, 4] and t[6, 6] and not t[6, 2]
+    # noisy block 3 sees previous-1 clean block 2 (not block 1) + its own noisy block
+    assert t[L + 6, 4] and t[L + 6, L + 6]
+    assert not t[L + 6, 2] and not t[L + 6, L + 2]
+    # noisy block 0 sees no clean history
+    assert not t[L, :L].any()
+
+
+def test_sliding_window_two_stream_matches_inference_block_causal():
+    torch.manual_seed(5)
+    # depth=2 with global_attn_every=2: layer 0 is local sliding (W=1), layer 1 global.
+    dit = make_dit(
+        swa_window_blocks=1, global_attn_every=2, randomize_ada=True
+    ).eval()
+    bs, nb, d = 8, 3, 4
+    z0 = torch.randn(1, nb, bs, d)
+    t_blocks = torch.rand(1, nb)
+    eps = torch.randn(1, nb * bs, d)
+    with torch.no_grad():
+        _, _, _, pred_target = flow_loss_all_blocks(
+            dit, z0, block_size=bs, detach_clean=False,
+            t_blocks=t_blocks, eps=eps,
+        )
+    for b in range(nb):
+        t_b = t_blocks[0, b]
+        z_t_b = (1 - t_b) * eps[:, b * bs:(b + 1) * bs] + t_b * z0[0, b]
+        history = z0[:, :b].reshape(1, b * bs, d)
+        with torch.no_grad():
+            pred_inf = predict_target_velocity(dit, history, z_t_b, float(t_b))
+        train_block_pred = pred_target[:, b * bs:(b + 1) * bs]
+        assert torch.allclose(train_block_pred, pred_inf, atol=1e-5), b
+
+
+def test_grad_checkpointing_matches_gradients():
+    torch.manual_seed(7)
+    dit_plain = make_dit(randomize_ada=True).train()
+    dit_ckpt = make_dit(randomize_ada=True).train()
+    dit_ckpt.load_state_dict(dit_plain.state_dict())
+    dit_ckpt.grad_checkpointing = True
+    bs, nb, d = 8, 3, 4
+    z0 = torch.randn(2, nb, bs, d)
+    t_blocks = torch.rand(2, nb)
+    eps = torch.randn(2, nb * bs, d)
+    fm_plain, _, _, _ = flow_loss_all_blocks(
+        dit_plain, z0, block_size=bs, t_blocks=t_blocks, eps=eps, cfg_drop_prob=0.0
+    )
+    fm_ckpt, _, _, _ = flow_loss_all_blocks(
+        dit_ckpt, z0, block_size=bs, t_blocks=t_blocks, eps=eps, cfg_drop_prob=0.0
+    )
+    assert torch.allclose(fm_plain, fm_ckpt, atol=1e-6)
+    fm_plain.backward()
+    fm_ckpt.backward()
+    nonzero = 0
+    for (name, p1), (_, p2) in zip(dit_plain.named_parameters(), dit_ckpt.named_parameters()):
+        assert p1.grad is not None and p2.grad is not None, name
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-4), name
+        nonzero += int(p1.grad.abs().sum().item() > 0)
+    assert nonzero > 0
+
+
+def test_preencoded_latent_dataset_and_stream_resume(tmp_path):
+    nb, bs, d = 20, 4, 3
+    arr = np.arange(nb * bs * d, dtype=np.float32).reshape(nb, bs, d)
+    path = tmp_path / "latents.npy"
+    np.save(path, arr.astype(np.float16))
+    path.with_suffix(".json").write_text(json.dumps({
+        "block_size": bs, "latent_dim": d, "num_blocks": nb, "vae_ckpt": "dummy.pt"
+    }))
+    ds = PreencodedLatentDataset(path, seq_len=2 * bs, block_size=bs)
+    assert len(ds) == 10
+    x0 = ds[0]
+    assert tuple(x0.shape) == (2, bs, d)
+    assert x0.dtype == torch.float16
+    assert torch.allclose(x0.float(), torch.tensor(arr[:2], dtype=torch.float32))
+    assert torch.allclose(ds[9].float(), torch.tensor(arr[18:20], dtype=torch.float32))
+    ds_limited = PreencodedLatentDataset(
+        path, seq_len=2 * bs, block_size=bs, max_sequences=4
+    )
+    assert len(ds_limited) == 4
+
+    # DeterministicBatchStream over pre-encoded windows resumes at the same global step.
+    stream = DeterministicBatchStream(ds, batch_size=3, seed=5, start_step=0, grad_accum=1)
+    batches = [stream.next_batch() for _ in range(6)]  # 3 batches/epoch, spans 2 epochs
+    assert tuple(batches[0].shape) == (3, 2, bs, d)
+    resumed = DeterministicBatchStream(ds, batch_size=3, seed=5, start_step=4, grad_accum=1)
+    for expected in batches[4:6]:
+        got = resumed.next_batch()
+        assert torch.allclose(got.float(), expected.float())

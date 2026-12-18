@@ -17,6 +17,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from src.data.pipeline import PackedTokenDataset, get_tokenizer
+from src.data.preencode_latents import PreencodedLatentDataset
 from src.inference.sample import load_default_prompts, sample_continuation
 from src.models.dit import DiT, flow_loss_all_blocks
 from src.models.vae import BlockVAE
@@ -26,6 +27,7 @@ from src.training.common import (
     apply_hardware_scaling,
     atomic_save,
     autocast_ctx,
+    build_adamw,
     build_training_checkpoint,
     capture_rng_state,
     fmt_secs,
@@ -51,6 +53,9 @@ def build_dit(cfg, device) -> DiT:
         n_heads=m["n_heads"],
         d_ff=m["d_ff"],
         dropout=m.get("dropout", 0.05),
+        swa_window_blocks=m.get("swa_window_blocks"),
+        global_attn_every=m.get("global_attn_every", 4),
+        grad_checkpointing=m.get("grad_checkpointing", False),
     ).to(device)
 
 
@@ -152,6 +157,42 @@ def evaluate_dit(dit, vae, loader, device, amp, cfg, max_batches, seed=4321,
     else:
         out["val_score"] = out["val_fm_mse"]
     return out
+
+
+@torch.no_grad()
+def evaluate_dit_latents(dit, loader, device, amp, cfg, max_batches, seed=4321):
+    """Validation flow loss directly on pre-encoded posterior-mean latents."""
+    dit.eval()
+    dcfg = cfg["data"]
+    block_size = dcfg["block_size"]
+    max_blocks = dcfg["seq_len"] // block_size
+    fm_sum = zero_sum = 0.0
+    n_batches = 0
+    for bi, latents in enumerate(loader):
+        if bi >= max_batches:
+            break
+        z0 = latents.to(device, non_blocking=True).float()
+        bsz = z0.shape[0]
+        g = torch.Generator().manual_seed(seed + bi * 7919)
+        eps = torch.rand(bsz, max_blocks * block_size, dit.latent_dim, generator=g).to(device)
+        t_blocks = torch.rand(bsz, max_blocks, generator=g).to(device)
+        with autocast_ctx(device, amp):
+            fm, zero, _, _ = flow_loss_all_blocks(
+                dit, z0, block_size, detach_clean=False,
+                t_blocks=t_blocks, eps=eps,
+            )
+        fm_sum += fm.item()
+        zero_sum += zero.item()
+        n_batches += 1
+    if n_batches == 0:
+        raise RuntimeError("Validation loader produced no batches")
+    return {
+        "val_fm_mse": fm_sum / n_batches,
+        "val_zero_mse": zero_sum / n_batches,
+        "val_mse_ratio": (fm_sum / zero_sum) if zero_sum > 0 else float("nan"),
+        "val_batches": n_batches,
+        "val_score": fm_sum / n_batches,
+    }
 
 
 def save_ckpt(path, dit, optimizer, scheduler, step, best_val_metric, cfg,
@@ -269,6 +310,17 @@ def main():
     block_size = dcfg["block_size"]
     max_blocks = dcfg["seq_len"] // block_size
     cfg_drop_prob = float(tcfg.get("cfg_drop_prob", 0.15))
+    train_latents_cache = None if joint else dcfg.get("train_latents_cache")
+    val_latents_cache = None if joint else dcfg.get("val_latents_cache")
+    if joint and (dcfg.get("train_latents_cache") or dcfg.get("val_latents_cache")):
+        print("[dit] joint VAE mode: ignoring pre-encoded latent caches", flush=True)
+    train_latent_mode = bool(train_latents_cache)
+    val_latent_mode = bool(val_latents_cache)
+    if train_latent_mode and not val_latent_mode:
+        raise ValueError(
+            "val_latents_cache must be set when train_latents_cache is enabled "
+            "(pre-encoded mode keeps the VAE off GPU during training)"
+        )
     print(
         f"[dit] mode={'joint' if joint else 'frozen'} device={device} bf16={amp} "
         f"gpu={torch.cuda.get_device_name(0) if device.type == 'cuda' else 'cpu'} "
@@ -277,11 +329,28 @@ def main():
     )
     print(f"[dit] output_root={cfg['output_root']} data={dcfg['train_cache']}", flush=True)
 
-    train_ds = PackedTokenDataset(dcfg["train_cache"], dcfg["seq_len"], block_size)
-    val_ds = PackedTokenDataset(
-        dcfg["val_cache"], dcfg["seq_len"], block_size,
-        max_sequences=dcfg.get("val_max_sequences"),
-    )
+    if train_latent_mode:
+        train_ds = PreencodedLatentDataset(
+            train_latents_cache, seq_len=dcfg["seq_len"], block_size=block_size
+        )
+    else:
+        train_ds = PackedTokenDataset(dcfg["train_cache"], dcfg["seq_len"], block_size)
+    if val_latent_mode:
+        val_ds = PreencodedLatentDataset(
+            val_latents_cache, seq_len=dcfg["seq_len"], block_size=block_size,
+            max_sequences=dcfg.get("val_max_sequences"),
+        )
+    else:
+        val_ds = PackedTokenDataset(
+            dcfg["val_cache"], dcfg["seq_len"], block_size,
+            max_sequences=dcfg.get("val_max_sequences"),
+        )
+    if train_latent_mode or val_latent_mode:
+        print(
+            f"[dit] latent caches: train={train_latents_cache or '-'} "
+            f"val={val_latents_cache or '-'}",
+            flush=True,
+        )
     nw = dcfg.get("num_workers", 0)
     val_bs = min(16, max(1, len(val_ds)))
     val_loader = DataLoader(
@@ -296,19 +365,59 @@ def main():
     )
 
     dit = build_dit(cfg, device)
-    vae, vae_ck = load_vae_checkpoint(cfg["vae_checkpoint"], device, requires_grad=joint)
+    dit.grad_checkpointing = bool(tcfg.get("grad_checkpointing", dit.grad_checkpointing))
+    dit.config["grad_checkpointing"] = dit.grad_checkpointing
+    if train_latent_mode and getattr(train_ds, "latent_dim", dit.latent_dim) != dit.latent_dim:
+        raise ValueError(
+            f"Latent cache latent_dim={train_ds.latent_dim} != DiT latent_dim={dit.latent_dim}"
+        )
     ref_vae = None
+    vae = None
+    vae_config = None
+    vae_ck_step = None
     if joint:
+        vae, vae_ck = load_vae_checkpoint(cfg["vae_checkpoint"], device, requires_grad=True)
+        vae_config = vae.config
+        vae_ck_step = vae_ck.get("step")
         ref_vae, _ = load_vae_checkpoint(cfg["vae_checkpoint"], device, requires_grad=False)
         ref_vae.eval()
         for p in ref_vae.parameters():
             p.requires_grad_(False)
-    vae.eval()
+        vae.eval()
+    elif train_latent_mode:
+        # Keep VAE off GPU during cached-latent training; read config/step only.
+        meta_ck = torch.load(cfg["vae_checkpoint"], map_location="cpu", weights_only=False)
+        vae_config = meta_ck["model_config"]
+        vae_ck_step = meta_ck.get("step")
+        del meta_ck
+    else:
+        vae, vae_ck = load_vae_checkpoint(cfg["vae_checkpoint"], device, requires_grad=False)
+        vae_config = vae.config
+        vae_ck_step = vae_ck.get("step")
+        vae.eval()
+    vae_params = f"{vae.num_parameters():,}" if vae is not None else "not-loaded(cached-latents)"
     print(
-        f"[dit] dit_params={dit.num_parameters():,} vae_params={vae.num_parameters():,} "
-        f"vae_ckpt_step={vae_ck.get('step')}",
+        f"[dit] dit_params={dit.num_parameters():,} vae_params={vae_params} "
+        f"vae_ckpt_step={vae_ck_step}",
         flush=True,
     )
+
+    def ensure_vae():
+        nonlocal vae
+        if vae is None:
+            print("[dit] lazily loading VAE onto GPU for periodic sampling", flush=True)
+            vae, _ = load_vae_checkpoint(cfg["vae_checkpoint"], device, requires_grad=False)
+            vae.eval()
+        return vae
+
+    def offload_vae_if_cached():
+        nonlocal vae
+        if train_latent_mode and not joint and vae is not None:
+            del vae
+            vae = None
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            print("[dit] offloaded/freed VAE after periodic sampling", flush=True)
 
     suffix = "dit_joint" if joint else "dit"
     out_dir = Path(cfg["out_dir"])
@@ -342,8 +451,11 @@ def main():
         groups.append(
             {"params": list(vae.parameters()), "lr": tcfg.get("vae_lr", tcfg["lr"])}
         )
-    optimizer = torch.optim.AdamW(groups, lr=tcfg["lr"], weight_decay=tcfg["weight_decay"],
-                                  betas=(0.9, 0.95))
+    optimizer = build_adamw(
+        groups, lr=tcfg["lr"], weight_decay=tcfg["weight_decay"],
+        betas=(0.9, 0.95), use_8bit=bool(tcfg.get("use_8bit_adam", False)),
+        label="dit",
+    )
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
         lr_lambda=lambda s: lr_lambda(s, tcfg["warmup_steps"], tcfg["max_steps"],
@@ -357,7 +469,7 @@ def main():
         dit.train()
         if joint:
             vae.train()
-        else:
+        elif vae is not None:
             vae.eval()
         if ref_vae is not None:
             ref_vae.eval()
@@ -366,10 +478,16 @@ def main():
         nonlocal best_score
         t0 = time.time()
         rng_before_val = capture_rng_state()
-        metrics = evaluate_dit(
-            dit, vae, val_loader, device, amp, cfg, tcfg["eval_batches"],
-            seed=cfg["seed"] + 4321, joint=joint, ref_vae=ref_vae,
-        )
+        if val_latent_mode:
+            metrics = evaluate_dit_latents(
+                dit, val_loader, device, amp, cfg, tcfg["eval_batches"],
+                seed=cfg["seed"] + 4321,
+            )
+        else:
+            metrics = evaluate_dit(
+                dit, vae, val_loader, device, amp, cfg, tcfg["eval_batches"],
+                seed=cfg["seed"] + 4321, joint=joint, ref_vae=ref_vae,
+            )
         # Keep validation from perturbing the training RNG stream for exact resume.
         restore_rng_state(rng_before_val)
         metrics.update({"type": "val", "step": s, "val_secs": time.time() - t0})
@@ -392,7 +510,7 @@ def main():
                 best_path, dit, optimizer, scheduler, s, best_score, cfg,
                 vae=vae if joint else None, joint=joint,
                 extra={"val_metrics": metrics, "val_score": best_score},
-                vae_config=vae.config,
+                vae_config=vae_config,
             )
             print(f"[dit] new best score={best_score:.4f} saved {best_path}", flush=True)
         set_modes()
@@ -422,12 +540,10 @@ def main():
         optimizer.zero_grad(set_to_none=True)
         fm_micro = recon_micro = kl_micro = ref_micro = 0.0
         for _ in range(micro):
-            tokens = stream.next_batch().to(device, non_blocking=True)
-            vae.eval()
-            if not joint:
-                with torch.no_grad():
-                    _, _, z_all = vae.encode(tokens, sample=True)
-                z_all = z_all.float()
+            batch = stream.next_batch().to(device, non_blocking=True)
+            bsz = batch.shape[0]
+            if train_latent_mode:
+                z_all = batch.float()
                 with autocast_ctx(device, amp):
                     fm, zero, _, _ = flow_loss_all_blocks(
                         dit, z_all, block_size, detach_clean=False,
@@ -435,32 +551,46 @@ def main():
                     )
                 loss = fm
             else:
-                with autocast_ctx(device, amp):
-                    mu_all, logvar_all, z_all = vae.encode(tokens, sample=True)
-                    # Clean history stream is detached inside the flow loss; only each
-                    # block's own noisy-target prediction sends gradient to its latent.
-                    fm, zero, _, _ = flow_loss_all_blocks(
-                        dit, z_all, block_size, detach_clean=True,
-                        cfg_drop_prob=cfg_drop_prob,
-                    )
-                    vae.train()  # enable decoder dropout for the reconstruction term
-                    hidden = vae.decode_hidden(z_all[:, sel], tokens[:, sel])
-                    weight = vae.token_embed.weight[: vae.real_vocab_size]
-                    recon = chunked_cross_entropy(hidden, tokens[:, sel], weight)
-                    kl_elem = 0.5 * (
-                        mu_all.float().pow(2) + logvar_all.float().exp()
-                        - 1.0 - logvar_all.float()
-                    )
-                    kl_free = kl_elem.clamp(min=tcfg["free_bits"]).sum(dim=-1).mean()
+                tokens = batch
+                vae.eval()
+                if not joint:
                     with torch.no_grad():
-                        mu_ref, logvar_ref, _ = ref_vae.encode(tokens, sample=False)
-                    kl_ref = diag_gaussian_kl(mu_all, logvar_all, mu_ref, logvar_ref).mean()
-                    loss = (
-                        fm
-                        + tcfg["recon_weight"] * recon
-                        + tcfg["beta_max"] * kl_free
-                        + tcfg["ref_kl_weight"] * kl_ref
-                    )
+                        _, _, z_all = vae.encode(tokens, sample=True)
+                    z_all = z_all.float()
+                    with autocast_ctx(device, amp):
+                        fm, zero, _, _ = flow_loss_all_blocks(
+                            dit, z_all, block_size, detach_clean=False,
+                            cfg_drop_prob=cfg_drop_prob,
+                        )
+                    loss = fm
+                else:
+                    with autocast_ctx(device, amp):
+                        mu_all, logvar_all, z_all = vae.encode(tokens, sample=True)
+                        # Clean history stream is detached inside the flow loss; only
+                        # each block's own noisy-target prediction sends gradient to
+                        # its latent.
+                        fm, zero, _, _ = flow_loss_all_blocks(
+                            dit, z_all, block_size, detach_clean=True,
+                            cfg_drop_prob=cfg_drop_prob,
+                        )
+                        vae.train()  # enable decoder dropout for the reconstruction term
+                        hidden = vae.decode_hidden(z_all[:, sel], tokens[:, sel])
+                        weight = vae.token_embed.weight[: vae.real_vocab_size]
+                        recon = chunked_cross_entropy(hidden, tokens[:, sel], weight)
+                        kl_elem = 0.5 * (
+                            mu_all.float().pow(2) + logvar_all.float().exp()
+                            - 1.0 - logvar_all.float()
+                        )
+                        kl_free = kl_elem.clamp(min=tcfg["free_bits"]).sum(dim=-1).mean()
+                        with torch.no_grad():
+                            mu_ref, logvar_ref, _ = ref_vae.encode(tokens, sample=False)
+                        kl_ref = diag_gaussian_kl(mu_all, logvar_all, mu_ref, logvar_ref).mean()
+                        loss = (
+                            fm
+                            + tcfg["recon_weight"] * recon
+                            + tcfg["beta_max"] * kl_free
+                            + tcfg["ref_kl_weight"] * kl_ref
+                        )
             loss = loss / micro
             loss.backward()
             fm_micro += fm.detach().item() / micro
@@ -480,7 +610,7 @@ def main():
         acc["kl"] += kl_micro
         acc["ref_kl"] += ref_micro
         log_count += 1
-        seqs_since_log += tokens.shape[0] * micro
+        seqs_since_log += bsz * micro
 
         if step % tcfg["log_every"] == 0 or step == 1:
             dt = time.time() - t_log
@@ -522,18 +652,21 @@ def main():
             run_validation(step)
         if step % tcfg["ckpt_every"] == 0:
             save_ckpt(last_path, dit, optimizer, scheduler, step, best_score, cfg,
-                      vae=vae if joint else None, joint=joint, vae_config=vae.config)
+                      vae=vae if joint else None, joint=joint, vae_config=vae_config)
         if sample_every > 0 and step % sample_every == 0:
-            dit.eval()
-            vae.eval()
             rng_before_sample = capture_rng_state()
-            run_periodic_sampling(dit, vae, cfg, step, device, block_size, max_blocks)
+            vae_sample = ensure_vae()
+            dit.eval()
+            vae_sample.eval()
+            run_periodic_sampling(dit, vae_sample, cfg, step, device, block_size, max_blocks)
+            del vae_sample
             restore_rng_state(rng_before_sample)
             set_modes()
+            offload_vae_if_cached()
 
     run_validation(step)
     save_ckpt(last_path, dit, optimizer, scheduler, step, best_score, cfg,
-              vae=vae if joint else None, joint=joint, vae_config=vae.config)
+              vae=vae if joint else None, joint=joint, vae_config=vae_config)
     print(f"[dit] done at step {step}; elapsed={fmt_secs(time.time() - t_start)}", flush=True)
 
 

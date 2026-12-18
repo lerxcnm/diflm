@@ -19,6 +19,9 @@ vae_checkpoint: outputs/checkpoints/vae_best.pt
 data:
   train_cache: outputs/data/tinystories_100m_train.npy
   val_cache: outputs/data/tinystories_100m_val.npy
+  # Optional pre-encoded frozen-VAE latents (frozen-DiT stage only; see README).
+  train_latents_cache: outputs/data/tinystories_100m_train_latents.npy
+  val_latents_cache: outputs/data/tinystories_100m_val_latents.npy
   train_tokens: 100000000
   val_tokens: 2000000
   seq_len: 256
@@ -37,6 +40,7 @@ vae:
   train:
     batch_size: 48
     grad_accum: 1
+    use_8bit_adam: true
     reference_vram_gb: 24.0
     auto_scale_batch: true
     lr: 0.0003
@@ -60,9 +64,14 @@ dit:
     n_heads: 8
     d_ff: 2048
     dropout: 0.05
+    swa_window_blocks: 8
+    global_attn_every: 4
+    grad_checkpointing: false
   train:
     batch_size: 8
     grad_accum: 4
+    grad_checkpointing: true
+    use_8bit_adam: true
     reference_vram_gb: 24.0
     auto_scale_batch: true
     lr: 0.0002

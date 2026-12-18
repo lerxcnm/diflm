@@ -32,5 +32,6 @@ train:
   val_every: 250
   ckpt_every: 1000
   eval_batches: 64
+  use_8bit_adam: false
 out_dir: outputs/checkpoints
 metrics_dir: outputs/metrics

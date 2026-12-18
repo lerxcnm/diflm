@@ -43,7 +43,7 @@ def apply_output_dir(cfg: dict, output_dir: str | Path = "outputs") -> dict:
             cfg[key] = _rebase_output_path(cfg[key], root)
     data = cfg.get("data")
     if isinstance(data, dict):
-        for key in ("train_cache", "val_cache"):
+        for key in ("train_cache", "val_cache", "train_latents_cache", "val_latents_cache"):
             if data.get(key):
                 data[key] = _rebase_output_path(data[key], root)
     return cfg
@@ -136,6 +136,35 @@ def atomic_save(obj, path: str | Path):
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(obj, tmp)
     os.replace(tmp, path)
+
+
+def build_adamw(
+    param_groups,
+    *,
+    lr: float,
+    weight_decay: float = 0.01,
+    betas: tuple[float, float] = (0.9, 0.95),
+    use_8bit: bool = False,
+    label: str = "train",
+):
+    """Create AdamW, optionally using bitsandbytes 8-bit AdamW with clean fallback."""
+    if use_8bit:
+        try:
+            import bitsandbytes as bnb
+
+            optimizer = bnb.optim.AdamW8bit(
+                param_groups, lr=lr, weight_decay=weight_decay, betas=betas
+            )
+            print(f"[{label}] optimizer=bitsandbytes.optim.AdamW8bit", flush=True)
+            return optimizer
+        except Exception as exc:  # ImportError, missing CUDA kernels, unsupported args
+            print(
+                f"[{label}] WARNING: use_8bit_adam requested but "
+                f"bitsandbytes.optim.AdamW8bit is unavailable ({exc!r}); "
+                "falling back to torch.optim.AdamW",
+                flush=True,
+            )
+    return torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay, betas=betas)
 
 
 def capture_rng_state() -> dict:

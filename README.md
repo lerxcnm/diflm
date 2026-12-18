@@ -20,6 +20,7 @@ RTX 3080 (10 GB); this project does **not** create or manage a virtualenv.
 ```text
 configs/                     YAML configs (VAE, smooth-VAE continuation, frozen/joint DiT, prompts)
 src/data/pipeline.py         GPT-2 tokenizer, streaming HF dataset cache, 16x16 block packing
+src/data/preencode_latents.py frozen-VAE latent memmap cache + JSON metadata + dataset
 src/models/blocks.py         attention, RoPE, AdaLN helpers, block-causal masks
 src/models/vae.py            per-block Text VAE + greedy/beam/sampling block decoder
 src/models/dit.py            two-stream block-causal flow DiT + inference helper
@@ -77,7 +78,8 @@ PYTHONPATH=. python -m src.training.train_dit --config configs/dit_tinystories.y
 # Stage 2b: joint VAE+DiT co-adaptation initialized from the frozen DiT checkpoint
 PYTHONPATH=. python -m src.training.train_dit --config configs/dit_joint_tinystories.yaml
 
-# Unit tests
+# Unit tests (17 tests, including sliding-window equivalence, checkpointing,
+# latent-cache windowing/resume, CFG, and full-state resume determinism)
 PYTHONPATH=. python -m pytest -q tests/test_core.py
 ```
 
@@ -160,6 +162,55 @@ PYTHONPATH=. python -m src.training.train_dit \
 
 Periodic samples are written to `<output-dir>/samples/step_XXXXXXX.{txt,jsonl}` at
 `sample_every` steps (they use distinct seeds per prompt and CFG from the config).
+
+### Stage-2 performance / long-context options
+
+All new fields are optional; old configs, checkpoints, and `--resume` remain compatible.
+
+1. **Pre-encoded frozen-VAE latent cache** — `src/data/preencode_latents.py` runs the
+   eval-mode VAE encoder once (`sample=False`, posterior mean `mu`) over a packed token
+   shard and writes a memmap `(num_blocks, block_size, latent_dim)` plus a `.json`
+   metadata sidecar (`block_size`, `latent_dim`, `num_blocks`, `vae_ckpt`, ...):
+
+   ```bash
+   PYTHONPATH=. python -m src.data.preencode_latents \
+       --config configs/colab_tinystories_100m.yaml \
+       --vae-ckpt /content/drive/MyDrive/latent_diff_run1/checkpoints/vae_best.pt \
+       --tokens-path /content/drive/MyDrive/latent_diff_run1/data/tinystories_100m_train.npy \
+       --out /content/drive/MyDrive/latent_diff_run1/data/tinystories_100m_train_latents.npy \
+       --batch-size 256 --dtype float16
+   ```
+
+   Repeat for the validation shard with `val_latents_cache`. Set
+   `data.train_latents_cache` and `data.val_latents_cache` in a DiT config
+   (`configs/colab_tinystories_100m.yaml` already does). In frozen (`--joint-vae` off)
+   mode `train_dit.py` uses `PreencodedLatentDataset` windows directly and does **not**
+   load the VAE onto the GPU during training; if `sample_every > 0` it lazily loads the
+   VAE for periodic samples and then offloads/frees it. Joint mode ignores latent caches.
+
+2. **Sliding-window local layers + periodic global attention** — DiT model config fields
+   `swa_window_blocks: null` (e.g. `8` = current block + previous 8 clean blocks) and
+   `global_attn_every: 4` (layers 3, 7, 11, ... in 0-based order use full block-causal
+   attention; all other layers use the sliding-window mask). Both the two-stream
+   training mask and the inference helper apply the same local/global layer pattern and
+   remain numerically equivalent. `null`/defaults reproduce the old full-attention model.
+
+3. **Gradient checkpointing** — `train.grad_checkpointing: false` by default. When true,
+   each DiT block forward is wrapped in `torch.utils.checkpoint.checkpoint(...,
+   use_reentrant=False)` during training, reducing activation memory with matching
+   gradients (covered by a smoke test).
+
+4. **8-bit AdamW** — `train.use_8bit_adam: false` by default. When true both
+   `train_vae.py` and `train_dit.py` try `bitsandbytes.optim.AdamW8bit`; if
+   `bitsandbytes` is missing or fails to initialize, they log a clear warning and fall
+   back to `torch.optim.AdamW`. Optimizer state saves/restores through the normal
+   full-state checkpoint path.
+
+`configs/colab_tinystories_100m.yaml` enables pre-encoded latent cache paths, SWA window
+8 with global attention every 4 layers, gradient checkpointing, and 8-bit AdamW for the
+scaled Colab preset. Existing `configs/dit_tinystories.yaml` and
+`configs/dit_joint_tinystories.yaml` keep `swa_window_blocks: null`,
+`grad_checkpointing: false`, `use_8bit_adam: false`, and `*_latents_cache: null`.
 
 ## Sampling and evaluation
 

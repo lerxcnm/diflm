@@ -6,12 +6,16 @@ data:
   block_size: 16
   val_max_sequences: 1024
   num_workers: 2
+  train_latents_cache: null
+  val_latents_cache: null
 model:
   d_model: 384
   depth: 6
   n_heads: 6
   d_ff: 1536
   dropout: 0.05
+  swa_window_blocks: null
+  global_attn_every: 4
 train:
   batch_size: 16
   grad_accum: 2
@@ -29,6 +33,8 @@ train:
   eval_batches: 32
   cfg_drop_prob: 0.15
   sample_every: 0
+  grad_checkpointing: false
+  use_8bit_adam: false
 vae_checkpoint: outputs/checkpoints/vae_best.pt
 out_dir: outputs/checkpoints
 metrics_dir: outputs/metrics

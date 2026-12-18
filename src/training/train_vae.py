@@ -17,6 +17,7 @@ from src.training.common import (
     apply_hardware_scaling,
     atomic_save,
     autocast_ctx,
+    build_adamw,
     build_training_checkpoint,
     capture_rng_state,
     fmt_secs,
@@ -196,8 +197,10 @@ def main():
         model.load_state_dict(init_ck["model"])
         print(f"[vae] initialized weights from {args.init_from} (step 0)", flush=True)
     print(f"[vae] parameters={model.num_parameters():,}", flush=True)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=tcfg["lr"], weight_decay=tcfg["weight_decay"], betas=(0.9, 0.95)
+    optimizer = build_adamw(
+        model.parameters(), lr=tcfg["lr"], weight_decay=tcfg["weight_decay"],
+        betas=(0.9, 0.95), use_8bit=bool(tcfg.get("use_8bit_adam", False)),
+        label="vae",
     )
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
